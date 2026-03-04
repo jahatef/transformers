@@ -141,16 +141,19 @@ class DINOv3ViTRopePositionEmbedding(nn.Module):
         self.config = config
         self.base = config.rope_theta
         self.head_dim = config.hidden_size // config.num_attention_heads
+        print(f"\ndim at rope: {self.head_dim}\n")
         self.num_patches_h = config.image_size // config.patch_size
         self.num_patches_w = config.image_size // config.patch_size
 
         inv_freq = 1 / self.base ** torch.arange(0, 1, 4 / self.head_dim, dtype=torch.float32)  # (head_dim / 4,)
         self.register_buffer("inv_freq", inv_freq, persistent=False)
+        print(f"\ninv_freq size: {self.inv_freq.size()}\n")
 
     def forward(self, pixel_values: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _, _, height, width = pixel_values.shape
         num_patches_h = height // self.config.patch_size
         num_patches_w = width // self.config.patch_size
+        print(self.head_dim)
 
         device = pixel_values.device
         device_type = device.type if isinstance(device.type, str) and device.type != "mps" else "cpu"
@@ -169,15 +172,23 @@ class DINOv3ViTRopePositionEmbedding(nn.Module):
                     jitter=self.config.pos_embed_jitter,
                     rescale=self.config.pos_embed_rescale,
                 )
-
+            torch.save(patch_coords.cpu(), "/workspace/megatron-lm/hf-tensors/coords")
             # (height * width, 2, head_dim / 4) -> (height * width, head_dim / 2) -> (height * width, head_dim)
+            print(f"inv_freq: {self.inv_freq}")
+            torch.save(self.inv_freq.cpu(), "/workspace/megatron-lm/hf-tensors/periods")
             angles = 2 * math.pi * patch_coords[:, :, None] * self.inv_freq[None, None, :]
+            print(f"\nangles size: {angles.size()}\n")
             angles = angles.flatten(1, 2)
+            print(f"\nangles size after flatten: {angles.size()}\n")
             angles = angles.tile(2)
+            torch.save(angles.cpu(), "/workspace/megatron-lm/hf-tensors/angles")
+            print(f"\nangles size after tile: {angles.size()}\n")
 
             cos = torch.cos(angles)
             sin = torch.sin(angles)
-
+            emb = torch.cat([sin, cos], dim=-1)
+            torch.save(emb.cpu(),"/workspace/megatron-lm/hf-tensors/cos_sin_cat_emb")
+            print(f"\n\n cos size: {cos.size()}, sin size: {sin.size()}\n\n")
         dtype = pixel_values.dtype
         return cos.to(dtype=dtype), sin.to(dtype=dtype)
 
@@ -239,7 +250,9 @@ def apply_rotary_pos_emb(
 
     q_prefix_tokens, q_patches = q.split((num_prefix_tokens, num_patches), dim=-2)
     k_prefix_tokens, k_patches = k.split((num_prefix_tokens, num_patches), dim=-2)
-
+    torch.save(torch.cat([sin,cos], dim=-1).cpu(),"/workspace/megatron-lm/hf-tensors/cos_sin_cat_emb_at_apply")
+    torch.save(rotate_half(q_patches).cpu(),"/workspace/megatron-lm/hf-tensors/rotate_half_tokens_q")
+    torch.save(rotate_half(k_patches).cpu(),"/workspace/megatron-lm/hf-tensors/rotate_half_tokens_k")
     # apply rope only to patch tokens
     q_patches = (q_patches * cos) + (rotate_half(q_patches) * sin)
     k_patches = (k_patches * cos) + (rotate_half(k_patches) * sin)
@@ -281,6 +294,9 @@ class DINOv3ViTAttention(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Input shape: Batch x Time x Channel"""
+        print(f"real_hidden_states size: {hidden_states.size()}")
+        print(f"\nhidden states size: {hidden_states.size()}\n")
+        torch.save(hidden_states.cpu(),"/workspace/megatron-lm/hf-tensors/attention-inputs")
 
         batch_size, patches, _ = hidden_states.size()
 
@@ -293,8 +309,15 @@ class DINOv3ViTAttention(nn.Module):
         value_states = value_states.view(batch_size, patches, self.num_heads, self.head_dim).transpose(1, 2)
 
         cos, sin = position_embeddings
+        print(f"pos emb sizes: {cos.size()}, {sin.size()}")
+        torch.save(query_states.cpu(),"/workspace/megatron-lm/hf-tensors/query-rope-inputs")
+        torch.save(key_states.cpu(),"/workspace/megatron-lm/hf-tensors/key-rope-inputs")
+        
+                
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
+        torch.save(query_states.cpu(),"/workspace/megatron-lm/hf-tensors/query-rope-outputs")
+        torch.save(key_states.cpu(),"/workspace/megatron-lm/hf-tensors/key-rope-outputs")
         attention_interface: Callable = ALL_ATTENTION_FUNCTIONS.get_interface(
             self.config._attn_implementation, eager_attention_forward
         )
@@ -312,7 +335,8 @@ class DINOv3ViTAttention(nn.Module):
 
         attn_output = attn_output.reshape(batch_size, patches, -1).contiguous()
         attn_output = self.o_proj(attn_output)
-
+        torch.save(attn_output.cpu(),"/workspace/megatron-lm/hf-tensors/attention-output")
+        assert False
         return attn_output, attn_weights
 
 
